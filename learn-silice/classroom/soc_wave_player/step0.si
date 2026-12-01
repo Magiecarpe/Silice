@@ -69,7 +69,8 @@ $$end
     uint1 peripheral   =  prev_mem_addr[$periph_bit$,1];
     uint1 peripheral_r =  peripheral & (prev_mem_rw == 4b0); // reading periph.
     uint1 peripheral_w =  peripheral & (prev_mem_rw != 4b0); // writing periph.
-	  // ---- memory access CPU <-> BRAM (reads and writes)
+	  uint1 leds_access = prev_mem_addr[0, 1];
+    // ---- memory access CPU <-> BRAM (reads and writes)
     // reads  RAM, peripherals => CPU
     memio.rdata   = // read data is either from memory or SOC peripherals
        // CPU reading from RAM
@@ -83,10 +84,15 @@ $$end
     ram.addr         = memio.addr;
     // writes CPU => peripherals
     if (peripheral_w) {
+      if (prev_mem_addr[0,1]) {
+        leds = prev_wdata;
+      }
+      
 $$if SIMULATION then
       // Add some simulation debug output here, convenient during development!
       __display("[cycle %d] CPU is writing %d to peripheral address @%x",
                 cycle,prev_wdata,prev_mem_addr);
+      
 $$end
     }
 
