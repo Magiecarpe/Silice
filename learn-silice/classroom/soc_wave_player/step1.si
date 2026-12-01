@@ -70,7 +70,7 @@ $$end
     uint1 peripheral_r =  peripheral & (prev_mem_rw == 4b0); // reading periph.
     uint1 peripheral_w =  peripheral & (prev_mem_rw != 4b0); // writing periph.
     uint1 leds_access            = prev_mem_addr[ 0,1];
-    uint1 audio_access = prev_mem_addr[14, 1];
+    uint1 audio_access = prev_mem_addr[13, 1];
 	  // ---- memory access CPU <-> BRAM (reads and writes)
     // reads  RAM, peripherals => CPU
     memio.rdata   = // read data is either from memory or SOC peripherals
