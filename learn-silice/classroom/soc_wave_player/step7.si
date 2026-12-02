@@ -35,9 +35,13 @@ group mem_io
 
 unit audio(input  uint8 audio_in,output uint4 audio_out)
 {
+  uint8 counter = 0;
+  uint4 low = 0;
+  uint4 high = 15;
   always {
     // simple passthrough
-    audio_out = audio_in[4,4];
+    audio_out = counter < audio_in ? high : low;
+    counter = counter + 1;
   }
 }
 
@@ -113,6 +117,8 @@ $$end
 
   // audio output
   audio audio;
+  uint23 beep_cnt(0);
+  uint2 beep_mode(0);
   // audio streaming
   $$PERIOD = 3124
   // we allocated 2x 512 8bit samples
@@ -146,7 +152,10 @@ $$end
     // ---- hardware audio streaming
     audio_l             = audio.audio_out; // feed output to on-board DAC
     audio_r             = audio.audio_out;
-    audio.audio_in      = audio_buffer.rdata0; // feed sample to audio out
+    uint1 beep_wave = (beep_mode == 2) ? (beep_cnt[22,1] ? beep_cnt[14,1] : beep_cnt[13,1]) : (beep_mode == 3) ? beep_cnt[14,1] : beep_cnt[15,1];
+    audio.audio_in = (beep_cnt != 0) ? (beep_wave ? 8d50 : 8d0) : audio_buffer.rdata0;
+    beep_cnt       = (beep_cnt != 0) ? (beep_cnt - 1) : 0;
+    //audio.audio_in      = audio_buffer.rdata0; // feed sample to audio out
     audio_buffer_select = audio_buffer_sample[9,1]    // if == 512, done reading
         ? ~audio_buffer_select : audio_buffer_select; // swap buffers
     audio_buffer.addr0  = audio_buffer_start_raddr         // start addr
@@ -183,6 +192,7 @@ $$end
     uint1 display_reset_access   = prev_mem_addr[ 2,1];
     uint1 sd_access              = prev_mem_addr[ 5,1];
     uint1 button_access          = prev_mem_addr[ 6,1];
+    uint1 sndgen_access          = prev_mem_addr[ 7,1];
     uint1 framebuffer_access     = prev_mem_addr[$periph_bit-2$,1];
 	  // ---- memory access CPU <-> BRAM (reads and writes)
     // reads  RAM, peripherals => CPU
@@ -221,6 +231,10 @@ $$end
       sd_mosi = sd_access ? prev_wdata[1,1] : sd_mosi;
       sd_csn  = sd_access ? prev_wdata[2,1] : sd_csn;
       /// audio
+      if (sndgen_access) {
+        beep_mode = prev_wdata[0,2];
+        beep_cnt = (prev_wdata[0,2] == 2) ? 23d8000000 : 23d1250000; // 0.32s coin 0.05 mur
+    }
 $$if SIMULATION then
       // Add some simulation debug output here, convenient during development!
       if (leds_access) {

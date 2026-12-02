@@ -19,7 +19,7 @@ antlr/*Parser.*
 
 # Nix
 result
-firmware/xpack-riscv-none-elf-gcc-15.2.0-1-linux-x64.tar.gz
+firmware/xpack-riscv-none-elf-gcc-15.2.0-1-linux-x64.*
 release/
 ../../../projects/blinky/ofl.tgz
 ../../../projects/blinky/release/

@@ -33,7 +33,7 @@ void main()
 
   // bouncing text
   int dx = 2;
-  int dy = 1;
+  int dy = 2;
   int x  = 0;
   int y  = 8;
   int corners = 0; 
@@ -54,23 +54,28 @@ void main()
       x  = 68;
       dx = -dx;
       seuil_corner += 1;
+      *SNDGEN = 1;
     } else if (x < 0) {
       x  = 0;
       dx = -dx;
       seuil_corner += 1;
+      *SNDGEN = 1;
     }
     y += dy;
     if (y > 120) {
       y  = 120;
       dy = -dy;
       seuil_corner += 1;
+      *SNDGEN = 1;
     } else if (y < 8) {
       y  = 8;
       dy = -dy;
       seuil_corner += 1;
+      *SNDGEN = 1;
     }
     if (seuil_corner == 2) {
       corners += 1;
+      *SNDGEN = 2;
     }
     seuil_corner = 0;
   }
