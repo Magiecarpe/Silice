@@ -32,15 +32,21 @@ void main()
   }
 
   // bouncing text
-  int dx = 3;
+  int dx = 2;
   int dy = 1;
   int x  = 0;
   int y  = 0;
   while (1) {
     display_set_cursor(x,y);
     printf("Hello world!");
+    pause(500000);
+    for (int i = y; i < y + 8; i++) {
+      for (int j = x; j < x + 60; j++) {
+         display_framebuffer()[i + (j << 7)] = i;
+      }
+    }
     x += dx;
-    if (x > 64) {
+    if (x > 68) {
       x  = 64;
       dx = -dx;
     } else if (x < 0) {
@@ -48,8 +54,8 @@ void main()
       dx = -dx;
     }
     y += dy;
-    if (y > 108) {
-      y  = 108;
+    if (y > 120) {
+      y  = 120;
       dy = -dy;
     } else if (y < 0) {
       y  = 0;
