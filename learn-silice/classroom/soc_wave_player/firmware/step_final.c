@@ -259,7 +259,7 @@ static void show_boot_screen(void)
   gfx_text(18, 72, COL_GREEN,  COL_DARKBG, "RGB332 + DSP HW");
   gfx_text(22, 86, COL_LGRAY,  COL_DARKBG,
            hw_rng_read() ? "HWRNG: ACTIF" : "RNG: LOGICIEL");
-  pause(14000000);
+  pause(500 * CYCLES_PER_MS);
 }
 
 void main(void)

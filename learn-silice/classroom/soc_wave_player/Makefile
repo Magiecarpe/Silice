@@ -92,10 +92,11 @@ step7.si : hardware/main.si
 	python3 ../tools/solutions.py -i hardware/main.si -s LED,AUDIO,SCREEN,BTN,SD,STREAM,HWFBUFFER > $@
 
 final: final.si
-	make -C firmware $(FIRMWARE) DEFINES="-DHWFBUFFER"
 ifeq ($(BOARD),verilator)
+	make -C firmware $(FIRMWARE) DEFINES="-DHWFBUFFER -DSILIXEL -DSIM_FAST"
 	silice-make.sh -s $@.si -b $(BOARD) -p basic,oled -o BUILD_$(subst :,_,$@) $(ARGS)
 else
+	make -C firmware $(FIRMWARE) DEFINES="-DHWFBUFFER"
 	silice-make.sh -s $@.si -b $(BOARD) -p basic,audio,oled,buttons,sdcard -o BUILD_$(subst :,_,$@) $(ARGS)
 endif
 

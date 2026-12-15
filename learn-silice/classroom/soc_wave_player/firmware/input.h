@@ -6,8 +6,12 @@
 #include "proj_config.h"
 #include "hw_regs.h"
 
-// 25 MHz FPGA clock
+// 25 MHz FPGA clock (scaled down when compiled with -DSIM_FAST for Verilator)
+#ifdef SIM_FAST
+#define CYCLES_PER_MS 1000U
+#else
 #define CYCLES_PER_MS 25000U
+#endif
 
 // ULX3S button masks
 #define BTN_FIRE1 (1 << 1)
