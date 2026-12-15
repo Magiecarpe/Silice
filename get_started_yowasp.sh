@@ -31,22 +31,20 @@ cd "$HOME"/.local/share/silice ; ./setup-python-env.sh ; cd -
 
 # -------------- install yowasp packages -----------------------------
 $VENV_DIR/bin/pip install "yowasp-yosys<=0.69"
-$VENV_DIR/bin/pip install yowasp-nextpnr-ice40
-$VENV_DIR/bin/pip install yowasp-nextpnr-ecp5
-$VENV_DIR/bin/pip install yowasp-nextpnr-himbaechel-gowin
-$VENV_DIR/bin/pip install yowasp-nextpnr-himbaechel-gatemate
+$VENV_DIR/bin/pip install --upgrade yowasp-nextpnr-ice40
+$VENV_DIR/bin/pip install --upgrade yowasp-nextpnr-ecp5
+$VENV_DIR/bin/pip install --upgrade yowasp-nextpnr-himbaechel-gowin
+$VENV_DIR/bin/pip install --upgrade yowasp-nextpnr-himbaechel-gatemate
 $VENV_DIR/bin/pip install requests
-$VENV_DIR/bin/pip install yowasp-silice
-$VENV_DIR/bin/pip install yowasp-silixel
+$VENV_DIR/bin/pip install --upgrade yowasp-silice
+$VENV_DIR/bin/pip install --upgrade yowasp-silixel
 
 # -------------- produce a python script for openFPGAloader  ---------------------------
 cat << EOF > ~/.local/share/silice/yowasp/openFPGALoader
 #!$HOME/.local/share/silice/.venv/bin/python3
 import yowasp_silice
 import sys
-if len(sys.argv) < 4:
-  sys.exit("Error: -b <board> <bitstream file> is expected")
-yowasp_silice.serve_openFPGALoader(sys.argv[2],sys.argv[3])
+yowasp_silice.serve_openFPGALoader(sys.argv[1:])
 EOF
 chmod +x ~/.local/share/silice/yowasp/openFPGALoader
 
