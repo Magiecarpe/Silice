@@ -33,18 +33,63 @@ group mem_io
 }
 
 // --------------------------------------------------
-// Audio output unit
+// Audio PWM output unit
 // --------------------------------------------------
-
-unit audio(input  uint8 audio_in,output uint4 audio_out)
+unit audio(input uint8 audio_in, output uint4 audio_out)
 {
   uint8 counter = 0;
-  uint4 low = 0;
-  uint4 high = 15;
+  uint4 low     = 0;
+  uint4 high    = 15;
   always {
-    // simple passthrough
     audio_out = counter < audio_in ? high : low;
-    counter = counter + 1;
+    counter   = counter + 1;
+  }
+}
+
+// --------------------------------------------------
+// Hardware sound generator unit (sndgen)
+// Generates short hardware beeps on button presses / bounces / corners
+//   mode 1 : low short beep  (381 Hz, 0.05 s)
+//   mode 2 : corner chime    (763 Hz -> 1526 Hz, 0.32 s)
+//   mode 3 : mid short beep  (763 Hz, 0.05 s)
+// --------------------------------------------------
+unit sndgen(
+  input  uint1 trigger,
+  input  uint2 mode_in,
+  output uint1 active(0),
+  output uint8 sample(0),
+) {
+  uint23 beep_cnt(0);
+  uint2  beep_mode(0);
+
+  always {
+    if (trigger) {
+      beep_mode = mode_in;
+      beep_cnt  = (mode_in == 2d2) ? 23d8000000 : 23d1250000;
+    } else {
+      beep_cnt  = (beep_cnt != 0) ? (beep_cnt - 1) : 0;
+    }
+    uint1 is_active = (beep_cnt != 0);
+    uint1 beep_wave = (beep_mode == 2d2)
+                    ? (beep_cnt[22,1] ? beep_cnt[14,1] : beep_cnt[13,1])
+                    : (beep_mode == 2d3) ? beep_cnt[14,1]
+                    :                      beep_cnt[15,1];
+    active = is_active;
+    sample = (is_active & beep_wave) ? 8d50 : 8d0;
+  }
+}
+
+// --------------------------------------------------
+// Hardware LED lightshow unit (PWM brightness on the 8 LEDs)
+// Controlled via *LIGHTSHOW @ 0x10400
+// --------------------------------------------------
+unit lightshow(input uint8 intensity, output uint8 leds_out)
+{
+  uint8 counter = 0;
+  always {
+    uint8 frac = intensity;
+    leds_out   = (counter < frac) ? 8hFF : 8h00;
+    counter    = counter + 1;
   }
 }
 
@@ -123,10 +168,13 @@ $$if not AUDIO then
   uint4 audio_r(0);
 $$end
 
-  // audio output
-  audio audio;
-  uint23 beep_cnt(0);
-  uint2 beep_mode(0);
+  // Hardware peripherals: PWM audio, sndgen, lightshow
+  audio     audio;
+  sndgen    snd;
+  lightshow lshow;
+  uint8     leds_cpu(0);      // *LEDS      @ 0x10004 (direct CPU LEDs)
+  uint8     lightshow_val(0); // *LIGHTSHOW @ 0x10400 (0=manual, 1..254=PWM, 255=audio sync)
+
   // audio streaming
   $$PERIOD = 3124
   // we allocated 2x 512 8bit samples
@@ -157,13 +205,21 @@ $$end
   // --- SOC logic, the always block is always active
   always {
     display.enable     = 0;       // maintain display enable low (pulses on use)
-    // ---- hardware audio streaming
+    snd.trigger        = 0;       // pulse on CPU write to *SNDGEN
+    snd.mode_in        = prev_wdata[0,2];
+
+    // ---- hardware LED lightshow (*LIGHTSHOW @ 0x10400)
+    // Audio amplitude (|sample - 128| * 2) for music-synced PWM when lightshow_val == 255
+    uint8 audio_amp = (audio_buffer.rdata0 == 8d0)   ? 8d0
+                    : (audio_buffer.rdata0 >= 8d128) ? ((audio_buffer.rdata0 - 8d128) << 1)
+                    :                                  ((8d128 - audio_buffer.rdata0) << 1);
+    lshow.intensity = (lightshow_val == 8d255) ? audio_amp : lightshow_val;
+    leds            = (lightshow_val == 8d0)   ? leds_cpu  : lshow.leds_out;
+
+    // ---- hardware audio streaming + sndgen
     audio_l             = audio.audio_out; // feed output to on-board DAC
     audio_r             = audio.audio_out;
-    uint1 beep_wave = (beep_mode == 2) ? (beep_cnt[22,1] ? beep_cnt[14,1] : beep_cnt[13,1]) : (beep_mode == 3) ? beep_cnt[14,1] : beep_cnt[15,1];
-    audio.audio_in = (beep_cnt != 0) ? (beep_wave ? 8d50 : 8d0) : audio_buffer.rdata0;
-    beep_cnt       = (beep_cnt != 0) ? (beep_cnt - 1) : 0;
-    //audio.audio_in      = audio_buffer.rdata0; // feed sample to audio out
+    audio.audio_in      = snd.active ? snd.sample : audio_buffer.rdata0;
     audio_buffer_select = audio_buffer_sample[9,1]    // if == 512, done reading
         ? ~audio_buffer_select : audio_buffer_select; // swap buffers
     audio_buffer.addr0  = audio_buffer_start_raddr         // start addr
@@ -176,6 +232,7 @@ $$end
             : (audio_buffer_sample+1) // go to next sample
           );
     audio_counter       = (audio_counter == $PERIOD$) ? 0 : (audio_counter+1);
+
     // ---- hardware display buffer
     frame_buffer.wenable1   = 0;
     display.enable          = fb_enabled & fb_wait[0,1];
@@ -190,18 +247,21 @@ $$end
     fb_pixcount             = (fb_enabled & fb_wait[0,1] & fb_channel[0,1])
                                            ? fb_pixcount + 1
                                            : fb_pixcount;
+
     // ---- check whether the CPU read from or wrote to a peripheral address
-    uint1 peripheral   =  prev_mem_addr[$periph_bit$,1];
-    uint1 peripheral_r =  peripheral & (prev_mem_rw == 4b0); // reading periph.
-    uint1 peripheral_w =  peripheral & (prev_mem_rw != 4b0); // writing periph.
-    uint1 audio_access =  prev_mem_addr[$periph_bit-1$,1];
+    uint1 peripheral             = prev_mem_addr[$periph_bit$,1];
+    uint1 peripheral_r           = peripheral & (prev_mem_rw == 4b0); // reading periph.
+    uint1 peripheral_w           = peripheral & (prev_mem_rw != 4b0); // writing periph.
+    uint1 audio_access           = prev_mem_addr[$periph_bit-1$,1];
     uint1 leds_access            = prev_mem_addr[ 0,1];
     uint1 display_direct_access  = prev_mem_addr[ 1,1];
     uint1 display_reset_access   = prev_mem_addr[ 2,1];
     uint1 sd_access              = prev_mem_addr[ 5,1];
     uint1 button_access          = prev_mem_addr[ 6,1];
     uint1 sndgen_access          = prev_mem_addr[ 7,1];
+    uint1 lightshow_access       = prev_mem_addr[ 8,1];
     uint1 framebuffer_access     = prev_mem_addr[$periph_bit-2$,1];
+
 	  // ---- memory access CPU <-> BRAM (reads and writes)
     // reads  RAM, peripherals => CPU
     memio.rdata   = // read data is either from memory or SOC peripherals
@@ -217,12 +277,13 @@ $$end
 		//                            ^^^^^^^ no write if on peripheral addresses
     ram.wdata        = memio.wdata;
     ram.addr         = memio.addr;
+
     // writes CPU => peripherals
-    if (peripheral_w & ~audio_access
-     & ~framebuffer_access
-                                    ) {
-      /// LEDs
-      leds           = leds_access ? prev_wdata[0,8] : leds;
+    if (peripheral_w & ~audio_access & ~framebuffer_access) {
+      /// LEDs (manual mode)
+      leds_cpu      = leds_access      ? prev_wdata[0,8] : leds_cpu;
+      /// Lightshow PWM intensity (*LIGHTSHOW @ 0x10400)
+      lightshow_val = lightshow_access ? prev_wdata[0,8] : lightshow_val;
       /// display
       if (display_direct_access) {
         // -> whether to send command or data
@@ -238,15 +299,16 @@ $$end
       sd_clk  = sd_access ? prev_wdata[0,1] : sd_clk;
       sd_mosi = sd_access ? prev_wdata[1,1] : sd_mosi;
       sd_csn  = sd_access ? prev_wdata[2,1] : sd_csn;
-      /// audio
+      /// hardware sound generator (unit sndgen)
       if (sndgen_access) {
-        beep_mode = prev_wdata[0,2];
-        beep_cnt = (prev_wdata[0,2] == 2) ? 23d8000000 : 23d1250000; // 0.32s coin 0.05 mur
-    }
+        snd.trigger = 1;
+      }
 $$if SIMULATION then
-      // Add some simulation debug output here, convenient during development!
       if (leds_access) {
-        __display("[cycle %d] LEDs: %b (%d)",cycle,leds,prev_wdata);
+        __display("[cycle %d] LEDs: %b (%d)", cycle, leds_cpu, prev_wdata);
+      }
+      if (lightshow_access) {
+        __display("[cycle %d] LIGHTSHOW intensity=%d", cycle, lightshow_val);
       }
       if (sndgen_access) {
         __display("[cycle %d] SNDGEN mode=%d", cycle, prev_wdata[0,2]);
@@ -264,7 +326,7 @@ $$end
                             | {prev_mem_addr[0,7],2b0}//addr from CPU (32bits)
                             | which; // sample address
       audio_buffer.wenable1 = audio_access; // write sample
-      // ---- display
+      // ---- display                                
       frame_buffer.wenable1 = framebuffer_access;
       fb_enabled            = fb_enabled | framebuffer_access;
       frame_buffer.addr1    = {prev_mem_addr[0,12],which}; //addr from CPU (32bits)

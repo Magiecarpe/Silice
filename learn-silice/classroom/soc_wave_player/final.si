@@ -45,6 +45,16 @@ unit audio(input  uint8 audio_in,output uint4 audio_out)
   }
 }
 
+unit lightshow(input uint8 intensity, output uint8 leds_out)
+{
+  uint8 counter = 0;
+  always {
+    uint8 frac = intensity;
+    leds_out = counter < frac ? ;
+    counter = counter + 1;
+  }
+}
+
 // --------------------------------------------------
 // SOC unit (main)
 // --------------------------------------------------
