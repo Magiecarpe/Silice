@@ -1,22 +1,28 @@
-// SL 2022-01-10 @sylefeb
-// https://github.com/sylefeb/Silice
+// SL 2022-01-10 @sylefeb - Extended SOC Wave Player & Mini-Console (ULX3S)
 // MIT license, see LICENSE_MIT in Silice repo root
 
-// Pre-compilation script, embeds compiled code within a string
-// Code has to be compiled into firmware/code.hex before
+// =============================================================================
+// HARDWARE FEATURE FLAGS  (1 = ENABLED, 0 = DISABLED / fallback to simple mode)
+// Flip any flag to 0 to isolate or debug a feature independently.
+// =============================================================================
+$$FEAT_RGB332      = 1  // 1: 256-color RGB332 framebuffer | 0: 6-bit grayscale
+$$FEAT_AUDIO_DSP   = 1  // 1: 3-mode DAC (4b/PWM/Sigma-Delta) + Stereo Echo + Pitch
+$$FEAT_SYNTH       = 1  // 1: Hardware Synth (NCO, LFSR Noise, Fade Envelope, Pan)
+$$FEAT_GFX_FX      = 1  // 1: Hardware OLED FX (Screen-Shake, Filters, Invert, Dim)
+$$FEAT_HW_RNG      = 1  // 1: 32-bit Hardware Galois LFSR RNG (*HWRNG @ 0x11000)
+$$FEAT_HW_DEBOUNCE = 1  // 1: Hardware 10.5 ms Button Debouncer on physical btns
+// =============================================================================
+
+// Pre-compilation script, embeds compiled firmware/code.hex
 $$dofile('pre_include_compiled.lua')
 
-// Setup memory size
-// - addrW is the address bus width
-// - the topmost bit is used to indicate peripheral access
-// - we thus allocate 2^(addrW-1) uint32 of RAM
+// Setup memory size: 2^(addrW-1) uint32 = 64 KB RAM, top bit = peripheral space
 $$addrW      = 15
 $$periph_bit = addrW-1
-// Configure BRAM (needed for write mask)
 $$config['bram_wmask_byte_wenable_width'] = 'data'
-// Includes the processor
+
+// Includes RISC-V RV32I processor & OLED SPI driver
 $include('../../../projects/ice-v/CPUs/ice-v.si')
-// Includes the SPIscreen driver
 $$ OLED_SLOW=1
 $include('../../../projects/ice-v/SOCs/ice-v-oled.si')
 
@@ -29,27 +35,210 @@ group mem_io
   uint$addrW$ addr(0),    // address, init is boot address
 }
 
-// --------------------------------------------------
-// Audio output unit
-// --------------------------------------------------
+// -----------------------------------------------------------------------------
+// Hardware Audio DAC Unit
+// -----------------------------------------------------------------------------
+$$if FEAT_AUDIO_DSP == 1 then
+// Multi-mode DAC:
+//   mode 0 : 4-bit passthrough (step 5 quality, for A/B comparison)
+//   mode 1 : 1-bit full-swing PWM at 97.6 kHz (step 6 quality)
+//   mode 2 : 1st-order 4-bit Sigma-Delta (noise-shaping at 25 MHz)
+unit audio_dac(
+  input  uint8 audio_in,
+  input  uint2 mode,
+  output uint4 audio_out(0),
+) {
+  uint8 pwm_cnt(0);
+  uint4 sd_err(0);
 
-unit audio(input  uint8 audio_in,output uint4 audio_out)
-{
-  uint8 counter = 0;
-  uint4 low     = 0;
-  uint4 high    = 15;
   always {
-    uint8 frac  = audio_in;
-    audio_out   = counter < frac ? high : low;
-    counter     = counter + 1;
+    // Mode 0: direct top 4 bits
+    uint4 out_raw = audio_in[4,4];
+
+    // Mode 1: 8-bit PWM over 0..15
+    uint4 out_pwm = (pwm_cnt < audio_in) ? 4d15 : 4d0;
+    pwm_cnt = pwm_cnt + 1;
+
+    // Mode 2: 1st-order Sigma-Delta on 4-bit DAC
+    uint4 coarse = audio_in[4,4];
+    uint4 frac   = audio_in[0,4];
+    uint5 sd_sum = {1b0, sd_err} + {1b0, frac};
+    uint1 carry  = sd_sum[4,1];
+    sd_err       = sd_sum[0,4];
+    uint4 out_sd = (coarse == 4d15) ? 4d15 : (coarse + {3b0, carry});
+
+    audio_out = (mode == 2d0) ? out_raw
+              : (mode == 2d1) ? out_pwm
+              :                 out_sd;
   }
 }
+$$else
+// Simple Step-6 PWM fallback
+unit audio_dac(
+  input  uint8 audio_in,
+  input  uint2 mode,
+  output uint4 audio_out(0),
+) {
+  uint8 counter(0);
+  always {
+    audio_out = (counter < audio_in) ? 4d15 : 4d0;
+    counter   = counter + 1;
+  }
+}
+$$end
 
-// --------------------------------------------------
-// SOC unit (main)
-// --------------------------------------------------
-//   some input/outputs do not exist in simulation and
-//   are therefore enclosed in pre-processor conditions
+$$if FEAT_SYNTH == 1 then
+// -----------------------------------------------------------------------------
+// Hardware Sound Synthesizer Unit (*SNDGEN @ 0x10200)
+//   Legacy mode (cmd[31] == 0): 1=low wall, 2=corner chime, 3=mid wall
+//   Synth  mode (cmd[31] == 1):
+//     [15:0]  half_period (cycles @ 25 MHz = 12500000 / freq_hz)
+//     [23:16] duration    (~10.5 ms per unit)
+//     [25:24] waveform    (0=square, 1=octave chime, 2=LFSR noise, 3=pitch drop)
+//     [27:26] pan         (0=center, 1=left, 2=right, 3=center)
+//     [28]    env_decay   (1=smooth linear fade-out, 0=flat)
+// -----------------------------------------------------------------------------
+unit hw_synth(
+  input  uint1  trigger,
+  input  uint32 cmd,
+  output uint1  active(0),
+  output uint8  sample_l(0),
+  output uint8  sample_r(0),
+) {
+  uint16 period_cfg(16d16384);
+  uint16 tone_cnt(0);
+  uint26 dur_cnt(0);
+  uint18 env_period(0);
+  uint18 env_sub(0);
+  uint8  env_val(0);
+  uint2  waveform(0);
+  uint2  pan(0);
+  uint1  env_decay(1);
+  uint1  wave(0);
+  uint1  noise_bit(0);
+  uint16 lfsr(16hACE1);
+
+  always {
+    // 16-bit maximal-length LFSR for retro explosion / noise FX
+    lfsr = {lfsr[0,15], lfsr[15,1] ^ lfsr[13,1] ^ lfsr[12,1] ^ lfsr[10,1]};
+
+    if (trigger) {
+      wave      = 0;
+      noise_bit = lfsr[0,1];
+      env_val   = 8d255;
+
+      if (cmd[31,1]) {
+        // Full programmable synth command
+        uint8 d    = (cmd[16,8] == 8d0) ? 8d1 : cmd[16,8];
+        period_cfg = (cmd[0,16] == 16d0) ? 16d16384 : cmd[0,16];
+        tone_cnt   = (cmd[0,16] == 16d0) ? 16d16384 : cmd[0,16];
+        dur_cnt    = {d, 18b0};
+        env_period = {d, 10b0};
+        env_sub    = {d, 10b0};
+        waveform   = cmd[24,2];
+        pan        = cmd[26,2];
+        env_decay  = cmd[28,1];
+      } else {
+        // Legacy 1 / 2 / 3 compatibility presets
+        if (cmd[0,2] == 2d2) {
+          period_cfg = 16d16384; // 763 Hz -> 1526 Hz chime
+          tone_cnt   = 16d16384;
+          dur_cnt    = {8d30, 18b0};
+          env_period = {8d30, 10b0};
+          env_sub    = {8d30, 10b0};
+          waveform   = 2d1;
+          pan        = 2d0;
+          env_decay  = 1;
+        } else if (cmd[0,2] == 2d3) {
+          period_cfg = 16d16384; // 763 Hz short
+          tone_cnt   = 16d16384;
+          dur_cnt    = {8d5, 18b0};
+          env_period = {8d5, 10b0};
+          env_sub    = {8d5, 10b0};
+          waveform   = 2d0;
+          pan        = 2d0;
+          env_decay  = 1;
+        } else {
+          period_cfg = 16d32768; // 381 Hz short
+          tone_cnt   = 16d32768;
+          dur_cnt    = {8d5, 18b0};
+          env_period = {8d5, 10b0};
+          env_sub    = {8d5, 10b0};
+          waveform   = 2d0;
+          pan        = 2d0;
+          env_decay  = 1;
+        }
+      }
+    } else {
+      if (dur_cnt != 0) {
+        dur_cnt = dur_cnt - 1;
+
+        // Exact 256-step linear decay envelope over the full note duration
+        if (env_sub == 0) {
+          env_sub = env_period;
+          env_val = (env_val != 0) ? (env_val - 1) : 0;
+        } else {
+          env_sub = env_sub - 1;
+        }
+
+        // Dynamic period for octave chime (mode 1) and downward sweep (mode 3)
+        uint8  drop = 8d255 - env_val;
+        uint16 cur_period = ((waveform == 2d1) & (env_val < 8d128))
+                          ? (period_cfg >> 1)
+                          : (waveform == 2d3)
+                          ? (period_cfg + {2b00, drop, 6b0})
+                          : period_cfg;
+
+        if (tone_cnt == 0) {
+          tone_cnt  = cur_period;
+          wave      = ~wave;
+          noise_bit = lfsr[0,1];
+        } else {
+          tone_cnt  = tone_cnt - 1;
+        }
+      }
+    }
+
+    uint1 is_active = (dur_cnt != 0);
+    active          = is_active;
+    uint1 out_bit   = (waveform == 2d2) ? noise_bit : wave;
+    // Comfortable max amplitude (~63/255) with smooth decay to 0
+    uint8 amp       = env_decay ? {2b00, env_val[2,6]} : 8d60;
+    uint8 s         = (is_active & out_bit) ? amp : 8d0;
+
+    sample_l = (pan != 2d2) ? s : 8d0;
+    sample_r = (pan != 2d1) ? s : 8d0;
+  }
+}
+$$end
+
+$$if FEAT_HW_DEBOUNCE == 1 then
+// -----------------------------------------------------------------------------
+// Hardware Button Debouncer (~10.5 ms filter at 25 MHz)
+// -----------------------------------------------------------------------------
+unit btn_debouncer(
+  input  uint7 raw_in,
+  output uint7 clean_out(0),
+) {
+  uint7  prev_raw(0);
+  uint18 stable_cnt(0);
+
+  always {
+    if (raw_in != prev_raw) {
+      prev_raw   = raw_in;
+      stable_cnt = 0;
+    } else if (stable_cnt != 18h3FFFF) {
+      stable_cnt = stable_cnt + 1;
+    } else {
+      clean_out  = prev_raw;
+    }
+  }
+}
+$$end
+
+// -----------------------------------------------------------------------------
+// SOC Unit (main)
+// -----------------------------------------------------------------------------
 unit main(
   output uint8 leds,
 $$if BUTTONS then
@@ -65,7 +254,6 @@ $$end
   output uint1 oled_resn,
   output uint1 oled_csn(0),
 $$if VERILATOR then
-  // configuration for SPIscreen simulation
   output uint2  spiscreen_driver(1/*SSD1351*/),
   output uint10 spiscreen_width(128),
   output uint10 spiscreen_height(128),
@@ -79,25 +267,33 @@ $$end
 ) {
 
 $$if SIMULATION then
-   // count cycles in simulation for debugging purposes
-   uint32 cycle(0);
+  uint32 cycle(0);
 $$end
 
   // SPIscreen (OLED) controller chip
   oled display(
-    oled_din        :> oled_mosi,
-    oled_clk        :> oled_clk,
-    oled_dc         :> oled_dc,
+    oled_din :> oled_mosi,
+    oled_clk :> oled_clk,
+    oled_dc  :> oled_dc,
   );
-  // allocate a BRAM for the display pixels
+
+  // Hardware framebuffer BRAM (128x128 bytes)
   simple_dualport_bram uint8 frame_buffer[$128*128$] = uninitialized;
   uint1  fb_enabled  = 0;
   uint14 fb_pixcount = 0;
   uint3  fb_channel  = 3b010;
   uint33 fb_wait     = 1;
 
+$$if FEAT_GFX_FX == 1 then
+  // Hardware video FX registers (*GFX_FX @ 0x10800)
+  uint2 gfx_filter(0);  // 0=RGB332, 1=Gray, 2=Sepia, 3=GameBoy
+  uint1 gfx_invert(0);  // 1=Invert colors
+  uint2 gfx_dim(0);     // 0=100%, 1=50%, 2=25%, 3=12.5%
+  uint7 gfx_shake_x(0); // Hardware scroll/shake X offset
+  uint7 gfx_shake_y(0); // Hardware scroll/shake Y offset
+$$end
+
 $$if not SDCARD then
-  // for simulation ('fake' inputs/outputs)
   uint1  sd_clk(0);
   uint1  sd_csn(0);
   uint1  sd_mosi(0);
@@ -105,165 +301,301 @@ $$if not SDCARD then
 $$end
 
 $$if not BUTTONS then
-  // for simulation ('fake' inputs/outputs)
   uint7 btns(0);
 $$end
 
+$$if FEAT_HW_DEBOUNCE == 1 then
+  btn_debouncer debouncer(raw_in <: btns);
+$$end
+
 $$if not AUDIO then
-  // for simulation ('fake' inputs/outputs)
   uint4 audio_l(0);
   uint4 audio_r(0);
 $$end
 
-  // audio output
-  audio audio;
-  // audio streaming
-  $$PERIOD = 3124
-  // we allocated 2x 512 8bit samples
+  // Dual Stereo Audio DACs
+  audio_dac dac_l;
+  audio_dac dac_r;
+  uint2  audio_dac_mode(2d2);  // Default: 2 = Sigma-Delta (or PWM if FEAT_AUDIO_DSP=0)
+  uint14 audio_period(14d3124); // Default: 3124 -> 8000 Hz at 25 MHz
+$$if FEAT_AUDIO_DSP == 1 then
+  uint1  audio_echo_en(0);
+  // 512-sample (64 ms @ 8 kHz) hardware delay line for stereo echo effect
+  simple_dualport_bram uint8 echo_buf[512] = {pad(0)};
+  uint9  echo_ptr(0);
+$$end
+
+$$if FEAT_SYNTH == 1 then
+  hw_synth synth;
+$$else
+  // Simple fallback beep generator
+  uint23 beep_cnt(0);
+  uint2  beep_mode(0);
+$$end
+
+$$if FEAT_HW_RNG == 1 then
+  // 32-bit Galois LFSR hardware RNG (*HWRNG @ 0x11000)
+  uint32 hw_lfsr(32hDEADBEEF);
+$$end
+
+  // Audio streaming double-buffer (2 x 512 8-bit samples)
   simple_dualport_bram uint8 audio_buffer[1024] = {pad(0)};
-  uint1  audio_buffer_select(0); // buffer to which we write
-  uint10 audio_buffer_sample(0); // sample being played
-  uint12 audio_counter(0);
+  uint1  audio_buffer_select(0); // buffer CPU writes to
+  uint10 audio_buffer_sample(0); // sample currently being played
+  uint14 audio_counter(0);
   uint10 audio_buffer_start_waddr <:: audio_buffer_select ? 512 : 0;
   uint10 audio_buffer_start_raddr <:: audio_buffer_select ?   0 : 512;
   uint32 audio_addr_cpu           <:: 32h18000 | {22b0,audio_buffer_start_waddr};
 
-  // RAM
-  // Instantiate the memory interface
+  // System RAM (64 KB) + RISC-V RV32I CPU
   mem_io memio;
-  // Instantiate a BRAM holding the system's RAM, 32bits words
-  // -> uses template "bram_wmask_byte", that turns wenable into a byte mask
   bram uint32 ram<"bram_wmask_byte">[$1<<(addrW-1)$] = $meminit$;
-
-  // Instantiate our CPU
   rv32i_cpu cpu( mem <:> memio );
 
-	// Variables to record previous cycle CPU access (peripherals memory mapping)
-  // The CPU issues a memory request a cycle i and expects the result at i+1
-	uint$addrW$ prev_mem_addr(0);
-	uint4       prev_mem_rw(0);
+  // Previous-cycle CPU bus capture (MMIO)
+  uint$addrW$ prev_mem_addr(0);
+  uint4       prev_mem_rw(0);
   uint32      prev_wdata(0);
 
-  // --- SOC logic, the always block is always active
   always {
-    display.enable     = 0;       // maintain display enable low (pulses on use)
-    // ---- hardware audio streaming
-    audio_l             = audio.audio_out; // feed output to on-board DAC
-    audio_r             = audio.audio_out;
-    audio.audio_in      = audio_buffer.rdata0; // feed sample to audio out
-    audio_buffer_select = audio_buffer_sample[9,1]    // if == 512, done reading
-        ? ~audio_buffer_select : audio_buffer_select; // swap buffers
-    audio_buffer.addr0  = audio_buffer_start_raddr         // start addr
-                        | {1b0,audio_buffer_sample[0,9]};  // current sample
-    audio_buffer.wenable1 = 0; // maintain write port low (pulses on CPU write)
-    audio_buffer_sample   =
-          audio_buffer_sample[9,1] ? 0 : ( // reset counter if done
-              audio_counter != $PERIOD$
-            ? audio_buffer_sample     // stay on sample if delay not elapsed
-            : (audio_buffer_sample+1) // go to next sample
-          );
-    audio_counter       = (audio_counter == $PERIOD$) ? 0 : (audio_counter+1);
-    // ---- hardware display buffer
+    display.enable = 0;
+
+$$if FEAT_SYNTH == 1 then
+    synth.trigger  = 0;
+    synth.cmd      = prev_wdata;
+$$end
+
+$$if FEAT_HW_RNG == 1 then
+    // Advance hardware LFSR every cycle (25 MHz)
+    hw_lfsr = {hw_lfsr[0,31], hw_lfsr[31,1] ^ hw_lfsr[21,1] ^ hw_lfsr[1,1] ^ hw_lfsr[0,1]};
+$$end
+
+    // ---- Hardware Audio Streaming + Stereo DSP + DACs
+    dac_l.mode = audio_dac_mode;
+    dac_r.mode = audio_dac_mode;
+    audio_l    = dac_l.audio_out;
+    audio_r    = dac_r.audio_out;
+
+    uint1 sample_tick = (audio_counter == audio_period);
+
+$$if FEAT_AUDIO_DSP == 1 then
+    echo_buf.addr0    = echo_ptr;
+    echo_buf.addr1    = echo_ptr;
+    echo_buf.wdata1   = audio_buffer.rdata0;
+    echo_buf.wenable1 = sample_tick;
+    echo_ptr          = sample_tick ? (echo_ptr + 1) : echo_ptr;
+
+    uint9 mix_r    = {1b0, audio_buffer.rdata0} + {1b0, echo_buf.rdata0};
+    uint8 stream_l = audio_buffer.rdata0;
+    uint8 stream_r = audio_echo_en ? mix_r[1,8] : audio_buffer.rdata0;
+$$else
+    uint8 stream_l = audio_buffer.rdata0;
+    uint8 stream_r = audio_buffer.rdata0;
+$$end
+
+$$if FEAT_SYNTH == 1 then
+    dac_l.audio_in = synth.active ? synth.sample_l : stream_l;
+    dac_r.audio_in = synth.active ? synth.sample_r : stream_r;
+$$else
+    uint1 beep_wave = (beep_mode == 2d2)
+                    ? (beep_cnt[22,1] ? beep_cnt[14,1] : beep_cnt[13,1])
+                    : (beep_mode == 2d3) ? beep_cnt[14,1] : beep_cnt[15,1];
+    uint8 beep_s    = beep_wave ? 8d50 : 8d0;
+    dac_l.audio_in  = (beep_cnt != 0) ? beep_s : stream_l;
+    dac_r.audio_in  = (beep_cnt != 0) ? beep_s : stream_r;
+    beep_cnt        = (beep_cnt != 0) ? (beep_cnt - 1) : 0;
+$$end
+
+    audio_buffer_select   = audio_buffer_sample[9,1]
+                          ? ~audio_buffer_select : audio_buffer_select;
+    audio_buffer.addr0    = audio_buffer_start_raddr
+                          | {1b0, audio_buffer_sample[0,9]};
+    audio_buffer.wenable1 = 0;
+    audio_buffer_sample   = audio_buffer_sample[9,1] ? 0 : (
+                            ~sample_tick
+                            ? audio_buffer_sample
+                            : (audio_buffer_sample + 1)
+                          );
+    audio_counter         = sample_tick ? 0 : (audio_counter + 1);
+
+    // ---- Hardware Display Buffer (RGB332 + optional GFX_FX)
     frame_buffer.wenable1   = 0;
     display.enable          = fb_enabled & fb_wait[0,1];
     display.data_or_command = 1;
-    display.byte            = frame_buffer.rdata0;
-    frame_buffer.addr0      = fb_pixcount;
-    fb_channel              = (fb_enabled & fb_wait[0,1])
-                                           ? {fb_channel[0,2],fb_channel[2,1]}
-                                           : fb_channel;
-    fb_wait                 = (fb_enabled) ? {fb_wait[0,32],fb_wait[32,1]}
-                                           : fb_wait;
-    fb_pixcount             = (fb_enabled & fb_wait[0,1] & fb_channel[0,1])
-                                           ? fb_pixcount + 1
-                                           : fb_pixcount;
-    // ---- check whether the CPU read from or wrote to a peripheral address
-    uint1 peripheral   =  prev_mem_addr[$periph_bit$,1];
-    uint1 peripheral_r =  peripheral & (prev_mem_rw == 4b0); // reading periph.
-    uint1 peripheral_w =  peripheral & (prev_mem_rw != 4b0); // writing periph.
-    uint1 audio_access =  prev_mem_addr[$periph_bit-1$,1];
-    uint1 leds_access            = prev_mem_addr[ 0,1]; //& ãudio_access
-    uint1 display_direct_access  = prev_mem_addr[ 1,1];
-    uint1 display_reset_access   = prev_mem_addr[ 2,1];
-    uint1 sd_access              = prev_mem_addr[ 5,1];
-    uint1 button_access          = prev_mem_addr[ 6,1];
-    uint1 framebuffer_access     = prev_mem_addr[$periph_bit-2$,1];
-	  // ---- memory access CPU <-> BRAM (reads and writes)
-    // reads  RAM, peripherals => CPU
-    memio.rdata   = // read data is either from memory or SOC peripherals
-       // CPU reading from RAM
-       (~peripheral_r                  ? ram.rdata          : 32b0)
-       // CPU reading from peripherals
-     | ((peripheral_r & sd_access)     ? {31b0,    sd_miso} : 32b0)
-     | ((peripheral_r & button_access) ? {25b0,       btns} : 32b0)
-     | ((peripheral_r & audio_access)  ? audio_addr_cpu     : 32b0)
+
+$$if FEAT_RGB332 == 1 then
+    uint8 pix = frame_buffer.rdata0;
+    uint6 r6  = {pix[5,3], pix[5,3]};
+    uint6 g6  = {pix[2,3], pix[2,3]};
+    uint6 b6  = {pix[0,2], pix[0,2], pix[0,2]};
+  $$if FEAT_GFX_FX == 1 then
+    uint8 luma_sum = {2b0, r6} + {1b0, g6, 1b0} + {2b0, b6};
+    uint6 gray6    = luma_sum[2,6];
+    uint6 fr = (gfx_filter == 2d0) ? r6
+             : (gfx_filter == 2d1) ? gray6
+             : (gfx_filter == 2d2) ? gray6
+             :                       (gray6 >> 2);
+    uint6 fg = (gfx_filter == 2d0) ? g6
+             : (gfx_filter == 2d1) ? gray6
+             : (gfx_filter == 2d2) ? (gray6 - (gray6 >> 2))
+             :                       gray6;
+    uint6 fb = (gfx_filter == 2d0) ? b6
+             : (gfx_filter == 2d1) ? gray6
+             : (gfx_filter == 2d2) ? (gray6 >> 1)
+             :                       (gray6 >> 3);
+    uint6 ir = gfx_invert ? ~fr : fr;
+    uint6 ig = gfx_invert ? ~fg : fg;
+    uint6 ib = gfx_invert ? ~fb : fb;
+    uint6 dr = ir >> gfx_dim;
+    uint6 dg = ig >> gfx_dim;
+    uint6 db = ib >> gfx_dim;
+    display.byte = fb_channel[1,1] ? {2b00, db}
+                 : (fb_channel[2,1] ? {2b00, dg} : {2b00, dr});
+    uint7 fb_x = fb_pixcount[7,7] + gfx_shake_x;
+    uint7 fb_y = fb_pixcount[0,7] + gfx_shake_y;
+    frame_buffer.addr0 = {fb_x, fb_y};
+  $$else
+    display.byte = fb_channel[1,1] ? {2b00, b6}
+                 : (fb_channel[2,1] ? {2b00, g6} : {2b00, r6});
+    frame_buffer.addr0 = fb_pixcount;
+  $$end
+$$else
+    display.byte       = frame_buffer.rdata0;
+    frame_buffer.addr0 = fb_pixcount;
+$$end
+
+    fb_channel  = (fb_enabled & fb_wait[0,1])
+                ? {fb_channel[0,2], fb_channel[2,1]}
+                : fb_channel;
+    fb_wait     = (fb_enabled) ? {fb_wait[0,32], fb_wait[32,1]} : fb_wait;
+    fb_pixcount = (fb_enabled & fb_wait[0,1] & fb_channel[0,1])
+                ? fb_pixcount + 1
+                : fb_pixcount;
+
+    // ---- Peripheral Address Decoding (word-aligned: byte_addr >> 2)
+    uint1 peripheral             = prev_mem_addr[$periph_bit$,1];
+    uint1 peripheral_r           = peripheral & (prev_mem_rw == 4b0);
+    uint1 peripheral_w           = peripheral & (prev_mem_rw != 4b0);
+    uint1 leds_access            = prev_mem_addr[ 0,1]; // 0x10004
+    uint1 display_direct_access  = prev_mem_addr[ 1,1]; // 0x10008
+    uint1 display_reset_access   = prev_mem_addr[ 2,1]; // 0x10010
+    uint1 sd_access              = prev_mem_addr[ 5,1]; // 0x10080
+    uint1 button_access          = prev_mem_addr[ 6,1]; // 0x10100
+    uint1 sndgen_access          = prev_mem_addr[ 7,1]; // 0x10200
+    uint1 audio_ctl_access       = prev_mem_addr[ 8,1]; // 0x10400
+    uint1 gfx_fx_access          = prev_mem_addr[ 9,1]; // 0x10800
+    uint1 rng_access             = prev_mem_addr[10,1]; // 0x11000
+    uint1 framebuffer_access     = prev_mem_addr[$periph_bit-2$,1]; // 0x14000
+    uint1 audio_access           = prev_mem_addr[$periph_bit-1$,1]; // 0x18000
+
+    // ---- Reads: RAM & Peripherals => CPU
+$$if FEAT_HW_DEBOUNCE == 1 then
+    uint7 btns_read = debouncer.clean_out;
+$$else
+    uint7 btns_read = btns;
+$$end
+
+    memio.rdata =
+       (~peripheral_r                  ? ram.rdata           : 32b0)
+     | ((peripheral_r & sd_access)     ? {31b0,    sd_miso}  : 32b0)
+     | ((peripheral_r & button_access) ? {25b0,  btns_read}  : 32b0)
+     | ((peripheral_r & audio_access)  ? audio_addr_cpu      : 32b0)
+$$if FEAT_HW_RNG == 1 then
+     | ((peripheral_r & rng_access)    ? hw_lfsr             : 32b0)
+$$end
     ;
-    // writes CPU => RAM
+
+    // ---- Writes: CPU => RAM
     ram.wenable = memio.wenable & {4{~memio.addr[$periph_bit$,1]}};
-		//                            ^^^^^^^ no write if on peripheral addresses
-    ram.wdata        = memio.wdata;
-    ram.addr         = memio.addr;
-    // writes CPU => peripherals
-    if (peripheral_w & ~audio_access
-     & ~framebuffer_access
-                                    ) {
+    ram.wdata   = memio.wdata;
+    ram.addr    = memio.addr;
+
+    // ---- Writes: CPU => Scalar Peripherals
+    if (peripheral_w & ~audio_access & ~framebuffer_access) {
       /// LEDs
-      leds           = leds_access ? prev_wdata[0,8] : leds;
-      /// display
+      leds = leds_access ? prev_wdata[0,8] : leds;
+
+      /// Direct OLED SPI (init commands)
       if (display_direct_access) {
-        // -> whether to send command or data
         display.enable          = (prev_wdata[9,1] | prev_wdata[10,1]);
-        // -> byte to send
         display.byte            = prev_wdata[0,8];
-        // -> data or command
         display.data_or_command = prev_wdata[10,1];
       }
-      // -> SPIscreen reset
-      oled_resn      = ~ (display_reset_access & prev_wdata[0,1]);
-      /// sdcard output pins
+      oled_resn = ~ (display_reset_access & prev_wdata[0,1]);
+
+      /// SD card SPI pins
       sd_clk  = sd_access ? prev_wdata[0,1] : sd_clk;
       sd_mosi = sd_access ? prev_wdata[1,1] : sd_mosi;
       sd_csn  = sd_access ? prev_wdata[2,1] : sd_csn;
-      /// audio
+
+      /// Hardware Sound Synthesizer (*SNDGEN @ 0x10200)
+      if (sndgen_access) {
+$$if FEAT_SYNTH == 1 then
+        synth.trigger = 1;
+$$else
+        beep_mode = prev_wdata[0,2];
+        beep_cnt  = (prev_wdata[0,2] == 2d2) ? 23d8000000 : 23d1250000;
+$$end
+      }
+
+$$if FEAT_AUDIO_DSP == 1 then
+      /// Audio DSP Control (*AUDIO_CTL @ 0x10400)
+      if (audio_ctl_access) {
+        audio_dac_mode = prev_wdata[0,2];
+        audio_echo_en  = prev_wdata[2,1];
+        if (prev_wdata[4,14] != 14d0) {
+          audio_period = prev_wdata[4,14];
+        }
+      }
+$$end
+
+$$if FEAT_GFX_FX == 1 then
+      /// Hardware Video FX (*GFX_FX @ 0x10800)
+      if (gfx_fx_access) {
+        gfx_filter  = prev_wdata[0,2];
+        gfx_invert  = prev_wdata[2,1];
+        gfx_dim     = prev_wdata[3,2];
+        gfx_shake_x = prev_wdata[5,7];
+        gfx_shake_y = prev_wdata[12,7];
+      }
+$$end
+
 $$if SIMULATION then
-      // Add some simulation debug output here, convenient during development!
       if (leds_access) {
-        __display("[cycle %d] LEDs: %b (%d)",cycle,leds,prev_wdata);
-        if (leds == 255) { __finish(); }// special LED value stops simulation
-                                        // convenient to interrupt from firmware
+        __display("[cycle %d] LEDs: %b (%d)", cycle, leds, prev_wdata);
+        if (leds == 255) { __finish(); }
       }
 $$end
     }
 
+    // ---- Writes: CPU => Streaming Audio BRAM & Framebuffer BRAM
     if (peripheral_w) {
       uint2 which = prev_mem_rw[1,2] | {2{prev_mem_rw[3,1]}};
-      //    ^^^^^ produces 0,1,2,3 based on write mask
-      // ---- audio
-      audio_buffer.wdata1   = prev_wdata >> {which,3b0};
-      //       ^^^ sample to be written ^^ (shift due to 32bits addressing)
+      // Audio streaming buffer
+      audio_buffer.wdata1   = prev_wdata >> {which, 3b0};
       audio_buffer.addr1    = audio_buffer_start_waddr
-                            | {prev_mem_addr[0,7],2b0}//addr from CPU (32bits)
-                            | which; // sample address
-      audio_buffer.wenable1 = audio_access; // write sample
-      // ---- display
+                            | {prev_mem_addr[0,7], 2b0}
+                            | which;
+      audio_buffer.wenable1 = audio_access;
+      // Display framebuffer
       frame_buffer.wenable1 = framebuffer_access;
       fb_enabled            = fb_enabled | framebuffer_access;
-      frame_buffer.addr1    = {prev_mem_addr[0,12],which}; //addr from CPU (32bits)
-      uint8 clr   = prev_wdata >> {which,3b0}; // get 8 bit channel value
-      frame_buffer.wdata1   = {2b00,clr[2,6]}; // remap to 6 bits per channel
+      frame_buffer.addr1    = {prev_mem_addr[0,12], which};
+      uint8 clr             = prev_wdata >> {which, 3b0};
+$$if FEAT_RGB332 == 1 then
+      frame_buffer.wdata1   = clr;             // Full 8-bit RGB332
+$$else
+      frame_buffer.wdata1   = {2b00, clr[2,6]}; // 6-bit grayscale
+$$end
     }
 
-    // record current access for next cycle memory mapping checks
-		prev_mem_addr = memio.addr;
-		prev_mem_rw   = memio.wenable;
+    // Capture current CPU bus request for next cycle
+    prev_mem_addr = memio.addr;
+    prev_mem_rw   = memio.wenable;
     prev_wdata    = memio.wdata;
 
 $$if SIMULATION then
     cycle = cycle + 1;
 $$end
-
-  } // end of always block
-
+  }
 }
-
-// --------------------------------------------------

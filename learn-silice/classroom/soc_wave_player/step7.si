@@ -168,11 +168,16 @@ $$end
             : (audio_buffer_sample+1) // go to next sample
           );
     audio_counter       = (audio_counter == $PERIOD$) ? 0 : (audio_counter+1);
-    // ---- hardware display buffer
+    // ---- hardware display buffer (RGB332 : RRR_GGG_BB)
+    uint8 pix   = frame_buffer.rdata0;
+    uint8 pix_b = {2b00, pix[0,2], pix[0,2], pix[0,2]}; // 2 bits -> 6 bits
+    uint8 pix_g = {2b00, pix[2,3], pix[2,3]};           // 3 bits -> 6 bits
+    uint8 pix_r = {2b00, pix[5,3], pix[5,3]};           // 3 bits -> 6 bits
     frame_buffer.wenable1   = 0;
     display.enable          = fb_enabled & fb_wait[0,1];
     display.data_or_command = 1;
-    display.byte            = frame_buffer.rdata0;
+    display.byte            = fb_channel[1,1] ? pix_b
+                            : (fb_channel[2,1] ? pix_g : pix_r);
     frame_buffer.addr0      = fb_pixcount;
     fb_channel              = (fb_enabled & fb_wait[0,1])
                                            ? {fb_channel[0,2],fb_channel[2,1]}
@@ -259,8 +264,8 @@ $$end
       frame_buffer.wenable1 = framebuffer_access;
       fb_enabled            = fb_enabled | framebuffer_access;
       frame_buffer.addr1    = {prev_mem_addr[0,12],which}; //addr from CPU (32bits)
-      uint8 clr   = prev_wdata >> {which,3b0}; // get 8 bit channel value
-      frame_buffer.wdata1   = {2b00,clr[2,6]}; // remap to 6 bits per channel
+      uint8 clr   = prev_wdata >> {which,3b0}; // get 8 bit RGB332 pixel
+      frame_buffer.wdata1   = clr;             // store full 8-bit RGB332
     }
 
     // record current access for next cycle memory mapping checks

@@ -1,4 +1,4 @@
-TSTS = $(wildcard step*.c test*.c)
+TSTS = $(filter-out step_final.c, $(wildcard step*.c test*.c))
 PRGS = $(basename $(TSTS))
 ARCH = riscv-none-elf
 # $(shell bash ../../../../tools/bash/riscv_arch.sh)
@@ -6,12 +6,18 @@ CC   = $(ARCH)-gcc
 AS   = $(ARCH)-as
 LD   = $(ARCH)-ld
 OBJS = sdcard.o div.o std.o config.o oled.o display.o printf.o mul.o crt0.o fat_io_lib.o
+FINAL_OBJS = gfx.o input.o storage.o player.o hw_lab.o game_dvd.o game_snake.o game_mines.o
 
 ifeq ($(BOARD),silixel)
   DEFINES += -DSILIXEL
 endif
 
 $(PRGS): %: %.o $(OBJS)
+		$(LD) --gc-sections -m elf32lriscv -b elf32-littleriscv -Tconfig_c.ld --no-relax -o code.elf $^
+		$(ARCH)-objcopy -O verilog code.elf code.hex
+		$(ARCH)-objdump --disassemble code.elf > code.s
+
+step_final: step_final.o $(FINAL_OBJS) $(OBJS)
 		$(LD) --gc-sections -m elf32lriscv -b elf32-littleriscv -Tconfig_c.ld --no-relax -o code.elf $^
 		$(ARCH)-objcopy -O verilog code.elf code.hex
 		$(ARCH)-objdump --disassemble code.elf > code.s

@@ -161,24 +161,24 @@ for l=1,nlumps do
   if string.match(name,'F_END') then
     in_flats = 0
   end
-  if string.match(name,'P1_END') then
+  if string.match(name,'P_END') or string.match(name,'P%d_END') then
     in_patches = 0
   end
   if string.match(name,'S_END') then
     in_patches = 0 -- freedoom uses some sprites as patches ...
   end
-  if in_flats == 1 then
+  if in_flats == 1 and size > 0 then
     lumps_flats[name] = { start=start, size=size }
     extract_lump(name,'flats/')
   end
-  if in_patches == 1 then
+  if in_patches == 1 and size > 0 then
     lumps_patches[name] = { start=start, size=size }
     extract_lump(name,'patches/')
   end
   if string.match(name,'F_START') then
     in_flats = 1
   end
-  if string.match(name,'P1_START') then
+  if string.match(name,'P_START') or string.match(name,'P%d_START') then
     in_patches = 1
   end
   if string.match(name,'S_START') then

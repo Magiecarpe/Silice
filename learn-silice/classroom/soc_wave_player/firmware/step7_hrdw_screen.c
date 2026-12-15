@@ -19,6 +19,30 @@
 #define BTN_LEFT  (1 << 5)
 #define BTN_RIGHT (1 << 6)
 
+// Couleurs RGB332 : r (0..7), g (0..7), b (0..3)
+#define RGB(r, g, b) ((((r) & 7) << 5) | (((g) & 7) << 2) | ((b) & 3))
+
+#define COL_BLACK   RGB(0, 0, 0)
+#define COL_WHITE   RGB(7, 7, 3)
+#define COL_RED     RGB(7, 0, 0)
+#define COL_GREEN   RGB(0, 7, 0)
+#define COL_BLUE    RGB(0, 0, 3)
+#define COL_YELLOW  RGB(7, 7, 0)
+#define COL_CYAN    RGB(0, 7, 3)
+#define COL_MAGENTA RGB(7, 0, 3)
+#define COL_ORANGE  RGB(7, 4, 0)
+#define COL_DARKBG  RGB(0, 0, 1)
+
+#define N_COLORS 6
+const unsigned char dvd_colors[N_COLORS] = {
+  COL_CYAN,
+  COL_YELLOW,
+  COL_MAGENTA,
+  COL_GREEN,
+  COL_ORANGE,
+  COL_RED,
+};
+
 #define N_ITEMS 3
 const char *menu_items[N_ITEMS] = {
   "DVD Bounce (normal)",
@@ -34,37 +58,46 @@ void fb_clear(unsigned char color)
   }
 }
 
+unsigned char bg_color(int y)
+{
+  // barre de score sombre en haut, degrade bleu nuit en dessous
+  if (y < 8) {
+    return COL_DARKBG;
+  }
+  return RGB(0, (y - 8) >> 5, (y - 8) >> 5);
+}
+
 int run_menu()
 {
-  fb_clear(0);
+  fb_clear(COL_BLACK);
   *LEDS = 0;
 
   int selected = 0;
-  int pulse = 0;
+  int color_idx = 0;
 
   while (1) {
     display_set_cursor(0, 0);
-    display_set_front_back_color((pulse + 127) & 255, pulse);
-    pulse += 7;
+    display_set_front_back_color(COL_BLACK, dvd_colors[color_idx]);
+    color_idx = (color_idx + 1) % N_COLORS;
     printf("     ===== MENU =====    \n\n");
 
     for (int i = 0; i < N_ITEMS; ++i) {
       if (i == selected) {
-        display_set_front_back_color(0, 255);
+        display_set_front_back_color(COL_BLACK, COL_CYAN);
       } else {
-        display_set_front_back_color(255, 0);
+        display_set_front_back_color(COL_WHITE, COL_BLACK);
       }
       printf("%d> %s\n", i, menu_items[i]);
     }
 
     display_set_cursor(0, 104);
-    display_set_front_back_color(180, 0);
+    display_set_front_back_color(RGB(3, 5, 3), COL_BLACK);
     printf("UP/DOWN : choisir\n");
     printf("FIRE1   : lancer\n");
     printf("FIRE2   : quitter\n");
 
-    // rythme du clignotement (~60 ms)
-    pause(1500000);
+    // rythme de l'en-tete (~120 ms)
+    pause(3000000);
 
     int b = *BUTTONS;
     if (b & BTN_DOWN) {
@@ -86,12 +119,12 @@ int run_menu()
 void run_dvd_game(int speed_pause)
 {
   volatile unsigned char *fb = display_framebuffer();
-  display_set_front_back_color(255, 0);
 
-  // gradient background
+  // fond colore (barre sombre en haut + degrade bleu/cyan fonce)
   for (int i = 0; i < 128; ++i) {
+    unsigned char c = bg_color(i);
     for (int j = 0; j < 128; ++j) {
-      fb[i + (j << 7)] = i;
+      fb[i + (j << 7)] = c;
     }
   }
 
@@ -101,12 +134,18 @@ void run_dvd_game(int speed_pause)
   int x  = 0;
   int y  = 8;
   int corners = 0;
+  int col_idx = 0;
   *LEDS = 0;
 
   while (1) {
+    // barre de score en jaune sur bleu fonce
     display_set_cursor(0, 0);
+    display_set_front_back_color(COL_YELLOW, COL_DARKBG);
     printf("Coins atteints : %d", corners);
+
+    // logo DVD avec sa couleur courante
     display_set_cursor(x, y);
+    display_set_front_back_color(dvd_colors[col_idx], COL_BLACK);
     printf("Hello world!");
 
     pause(speed_pause);
@@ -118,10 +157,11 @@ void run_dvd_game(int speed_pause)
       break;
     }
 
-    // effacer l'ancien texte en restaurant le degrade
+    // effacer l'ancien texte en restaurant le fond degrade
     for (int i = y; i < y + 8; ++i) {
+      unsigned char c = bg_color(i);
       for (int j = x; j < x + 60; ++j) {
-        fb[i + (j << 7)] = i;
+        fb[i + (j << 7)] = c;
       }
     }
 
@@ -148,6 +188,11 @@ void run_dvd_game(int speed_pause)
       y = 8;
       dy = -dy;
       hit_y = 1;
+    }
+
+    if (hit_x || hit_y) {
+      // changer la couleur du logo a chaque rebond (comme un vrai logo DVD!)
+      col_idx = (col_idx + 1) % N_COLORS;
     }
 
     if (hit_x && hit_y) {
