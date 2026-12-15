@@ -19,6 +19,9 @@ $include('../../../projects/ice-v/CPUs/ice-v.si')
 // Includes the SPIscreen driver
 $$ OLED_SLOW=1
 $include('../../../projects/ice-v/SOCs/ice-v-oled.si')
+$$if VERILATOR then
+import('sim_btns.v')
+$$end
 
 // Memory interface between SOC and CPU
 group mem_io
@@ -105,8 +108,13 @@ $$if not SDCARD then
 $$end
 
 $$if not BUTTONS then
+$$if VERILATOR then
+  sim_btns vbtns(clock <: clock);
+  uint7 btns <:: vbtns.btns_out[0,7];
+$$else
   // for simulation ('fake' inputs/outputs)
   uint7 btns(0);
+$$end
 $$end
 
 $$if not AUDIO then
@@ -239,8 +247,9 @@ $$if SIMULATION then
       // Add some simulation debug output here, convenient during development!
       if (leds_access) {
         __display("[cycle %d] LEDs: %b (%d)",cycle,leds,prev_wdata);
-        if (leds == 255) { __finish(); }// special LED value stops simulation
-                                        // convenient to interrupt from firmware
+      }
+      if (sndgen_access) {
+        __display("[cycle %d] SNDGEN mode=%d", cycle, prev_wdata[0,2]);
       }
 $$end
     }
